@@ -48,6 +48,14 @@ C_WARN      = (255, 200, 40)
 TICK_INTERVAL = 1.0            # секунда игровой логики
 CURE_START_DELAY = 30.0        # через сколько секунд начинают разрабатывать лекарство
 
+# ============================== КЛИМАТ РЕГИОНОВ ==============================
+# Холодные/жаркие регионы (индексы в REGIONS_DEF). Устойчивость вируса к
+# холоду/жаре снимает штраф скорости заражения в «враждебном» климате.
+COLD_REGIONS = {0, 1, 4, 16, 19, 29, 30, 41, 42}   # Аляска..Сибирь, Гренландия, Исландия
+HOT_REGIONS  = {8, 9, 10, 11, 12, 13, 14,          # Центральная/Южная Америка
+                23, 24, 25, 26, 27,                # Африка
+                34, 35, 36, 37}                    # Юго-Восточная Азия
+
 # ============================== РЕГИОНЫ ==============================
 # Каждый регион: название, население, прямоугольник (x, y, w, h), соседи.
 # Сетка ~45 регионов, расположенных «как карта мира»:
@@ -114,6 +122,7 @@ class Region:
         self.healthy = self.total_pop
         self.infected = 0
         self.dead = 0
+        self.immune = 0            # переболевшие с устойчивым иммунитетом
         self.infected_bool = False
         self.dead_region = False
 
@@ -121,8 +130,22 @@ class Region:
     def infected_pct(self):
         return self.infected / self.total_pop if self.total_pop else 0
 
+    @property
+    def climate(self):
+        """Холодный / жаркий / умеренный климат региона."""
+        if self.idx in COLD_REGIONS:
+            return "cold"
+        if self.idx in HOT_REGIONS:
+            return "hot"
+        return "temperate"
+
+    @property
+    def closed(self):
+        """Регион закрыт для ручного заражения (закрыть может игрок-человечество)."""
+        return getattr(self, "closed_by_human", False)
+
     def color(self):
-        if self.dead_region or self.healthy == 0:
+        if self.dead_region or (self.healthy == 0 and self.infected == 0):
             return C_DEAD
         if not self.infected_bool:
             return C_GREEN
@@ -165,41 +188,60 @@ UPGRADES = {
         ("Некротическая фаза",24,"Тяжесть 10, смертность 10"),
     ],
     "resistance": [
-        ("Холодоустойчивость",6, "Лекарство замедляется"),
-        ("Жароустойчивость",  8, "Лекарство замедляется"),
+        ("Холодоустойчивость",6, "Работа в холоде, лекарство -"),
+        ("Жароустойчивость",  8, "Работа в жаре, лекарство -"),
         ("Скрытность",        14,"Доктор медленнее реагирует"),
         ("Геномная стабильность",20,"Сильное замедление лекарства"),
     ],
 }
 
-# Влияние каждой купленной прокачки: (тяжесть, смертность, скорость заражения, infect_spread_bonus, cure_slow)
+# Влияние каждой купленной прокачки: (тяжесть, смертность, скорость заражения, spread_bonus)
 SYMPTOMS_EFFECTS = [(1, 0, 0, 0), (2, 1, 0, 0), (4, 3, 1, 0), (7, 6, 1, 0), (10, 10, 2, 0)]
 TRANSMISSION_EFFECTS = [(0, 0, 1, 0.03), (0, 0, 1, 0.05), (0, 0, 2, 0.09), (0, 0, 2, 0.13), (0, 0, 3, 0.22)]
 RESIST_EFFECTS = [(0, 0, 0.15), (0, 0, 0.2), (0, 0, 0.3), (0, 0, 0.45)]
+
+# Периодические мутации вируса (случайные события, как в Plague Inc).
+MUTATIONS = [
+    {"name": "Рекомбинация РНК",   "severity": 1, "lethality": 0, "infect": 1.05, "spread": 1.00},
+    {"name": "Гликозилирование",  "severity": 0, "lethality": 0, "infect": 1.10, "spread": 1.00},
+    {"name": "Нейраминидаза",     "severity": 1, "lethality": 0, "infect": 1.00, "spread": 1.10},
+    {"name": "Цитокиновый шторм", "severity": 2, "lethality": 1, "infect": 1.00, "spread": 1.00},
+    {"name": "Тропизм тканей",    "severity": 0, "lethality": 1, "infect": 1.05, "spread": 1.00},
+    {"name": "Антигенный сдвиг",  "severity": 1, "lethality": 0, "infect": 1.05, "spread": 1.05},
+]
 
 
 class Virus:
     def __init__(self):
         self.dna_points = 10
         self.bought = {"transmission": set(), "symptoms": set(), "resistance": set()}
+        # Накопленные эффекты случайных мутаций
+        self.mut_severity = 0
+        self.mut_lethality = 0
+        self.infect_mult = 1.0
+        self.spread_mult = 1.0
+        self.hardened = set()        # регионы, где вирус «закалился» климатом
+        self._mut_timer = random.uniform(25.0, 45.0)
 
     @property
     def severity(self):
         s = sum(SYMPTOMS_EFFECTS[i][0] for i in self.bought["symptoms"])
-        return s
+        return s + self.mut_severity
 
     @property
     def lethality(self):
-        return sum(SYMPTOMS_EFFECTS[i][1] for i in self.bought["symptoms"])
+        return sum(SYMPTOMS_EFFECTS[i][1] for i in self.bought["symptoms"]) + self.mut_lethality
 
     @property
     def infect_rate(self):
-        return 1 + sum(TRANSMISSION_EFFECTS[i][2] for i in self.bought["transmission"]) \
-               + sum(SYMPTOMS_EFFECTS[i][2] for i in self.bought["symptoms"])
+        base = 1 + sum(TRANSMISSION_EFFECTS[i][2] for i in self.bought["transmission"]) \
+                  + sum(SYMPTOMS_EFFECTS[i][2] for i in self.bought["symptoms"])
+        return base * self.infect_mult
 
     @property
     def spread_chance(self):
-        return 0.02 + sum(TRANSMISSION_EFFECTS[i][3] for i in self.bought["transmission"])
+        return (0.02 + sum(TRANSMISSION_EFFECTS[i][3] for i in self.bought["transmission"])) \
+               * self.spread_mult
 
     @property
     def cure_slow(self):
@@ -217,6 +259,46 @@ class Virus:
             self.bought[branch].add(idx)
             return True
         return False
+
+    def add_dna(self, amount):
+        """Начисление ДНК с учётом потолка (100, +50 за «Геномную стабильность»)."""
+        limit = 100 + (50 if 3 in self.bought["resistance"] else 0)
+        self.dna_points = min(limit, self.dna_points + int(amount))
+
+    def climate_factor(self, region):
+        """Множитель скорости заражения с учётом климата региона."""
+        if region.idx in self.hardened:
+            return 1.0
+        cl = region.climate
+        if cl == "cold" and 0 not in self.bought["resistance"]:
+            return 0.55
+        if cl == "hot" and 1 not in self.bought["resistance"]:
+            return 0.6
+        return 1.0
+
+
+# ============================== БОЛЕЗНИ-ШТАММЫ ==============================
+# Отдельный слой прокачки: (название, цена ДНК, тяжесть, летальность).
+# Штаммы дают синергию — несколько активных болезней усиливают друг друга.
+
+DISEASES_DEF = [
+    ("Ринит",              4,  1, 0),   # насморк: почти безвреден, лёгкая тяжесть
+    ("Анемия",             7,  1, 1),
+    ("Пневмония",         10,  2, 1),
+    ("Гепатит",           13,  2, 2),
+    ("Менингит",          16,  3, 2),
+    ("Геморрагическая лихорадка", 20, 3, 4),
+]
+
+# ============================== СПОСОБНОСТИ ==============================
+# Активные способности за ДНК с перезарядкой: (название, цена, КД в секундах, описание).
+
+ABILITIES_DEF = [
+    ("Биоаэрозоль",     20, 90.0, "Заражает до 4 регионов мгновенно"),
+    ("Ускорить репликацию", 12, 45.0, "Всплеск заразности на 20 с"),
+    ("Гемоглобин-усилитель", 15, 0.0, "Пассивно: +100% ДНК от трупов"),
+    ("Глубокая спячка", 18, 120.0, "Лекарство встаёт на 25 с"),
+]
 
 
 # ============================== ИГРА ==============================
@@ -253,6 +335,8 @@ class Game:
 
     def reset(self):
         self.regions = make_regions()
+        for r in self.regions:
+            r.closed_by_human = False   # карантины/закрытия границ humanity
         self.virus = Virus()
         self.started = False
         self.game_over = False
@@ -264,7 +348,17 @@ class Game:
         self.cure_started = False
         self.news = ["Кликните по региону, чтобы заразить его."]
         self.selected_branch = "transmission"
-        # Раскладка кнопок прокачки (вкладки + список выбранный ветки)
+        # --- новые системы: болезни-штаммы, способности, события ----------
+        self.diseases = {name: {"bought": False, "severity": sev, "lethality": let}
+                         for name, cost, sev, let in DISEASES_DEF}
+        self.abilities = {name: {"cost": cost, "cool": cool, "desc": desc,
+                                 "cooldown": 0.0, "bought": False}
+                          for name, cost, cool, desc in ABILITIES_DEF}
+        self.replication_boost = 0   # тики усиленной репликации
+        self.cure_freeze = 0         # тики заморозки разработки лекарства
+        self.events_log = []          # последние случайные события для журнала
+        self.humanity_actions_done = set()
+        # Раскладка кнопок прокачки (вкладки + список выбранной ветки)
         self.buttons = self._make_buttons()
 
     # ---------- кнопки ----------
@@ -306,6 +400,29 @@ class Game:
         v = self.virus
         new_dna = 0
 
+        # Игровые часы идут синхронно с тиками модели: так логика одинакова
+        # в окне игры и в headless-прогонах, а таймеры мутаций/КД не зависят
+        # от частоты кадров.
+        if self.started:
+            self.elapsed += TICK_INTERVAL
+            for a in self.abilities.values():
+                if a["cooldown"] > 0:
+                    a["cooldown"] -= TICK_INTERVAL
+            if getattr(self, "replication_boost", 0) > 0:
+                self.replication_boost -= 1
+            if getattr(self, "cure_freeze", 0) > 0:
+                self.cure_freeze -= 1
+
+        # Эффективные характеристики вируса: прокачка + мутации + штаммы
+        # болезней (с синергием за каждую пару активных штаммов).
+        dis_sev, dis_let, synergy = self.disease_effects()
+        eff_sev = v.severity + dis_sev
+        eff_let = v.lethality + dis_let
+        boost = 1.35 if getattr(self, "replication_boost", 0) > 0 else 1.0
+        eff_infect = v.infect_rate * boost
+        eff_spread = v.spread_chance * boost
+        rec_mult = max(0.25, 1.0 - 0.06 * eff_let)   # летальный вирус не «отпускают»
+
         # --- Фаза 1: рост заражения и смертность в активных очагах -------
         for r in self.regions:
             if not r.infected_bool or r.infected <= 0:
@@ -314,26 +431,43 @@ class Game:
             # min(..., healthy // 2) — вирус не «съедает» весь регион за один
             # тик: часть населения всегда остаётся здоровой и является
             # резервуаром для дальнейшего распространения.
-            growth = int(r.infected * (0.10 + 0.03 * v.infect_rate)) \
-                     + int(r.healthy * 0.01 * v.infect_rate)
+            cf = v.climate_factor(r)
+            growth = int((r.infected * (0.10 + 0.03 * eff_infect)
+                          + r.healthy * 0.01 * eff_infect) * cf)
             growth = min(growth, r.healthy // 2)
             r.healthy -= growth
             r.infected += growth
 
+            # Выздоровление: часть носителей переболевает и получает иммунитет.
+            # Иммунные не заражаются снова — их сложнее взять даже вручную.
+            imm_share = r.immune / max(1, r.total_pop)
+            recovered = int(r.infected * RECOVERY_BASE_RATE * rec_mult * (1.0 + 2.5 * imm_share))
+            recovered = min(recovered, max(0, r.infected - 1))
+            if recovered > 0:
+                r.infected -= recovered
+                r.immune += recovered
+
             # Смерти: зависят от летальности и доли заражённых.
             # При летальности 0 носительство бессмертно — вирус не «угасает».
-            if v.lethality > 0 and r.infected > 0:
-                deaths = int(max(1, r.infected * (0.001 + v.lethality * 0.0011)))
+            if eff_let > 0 and r.infected > 0:
+                deaths = int(max(1, r.infected * (0.001 + eff_let * 0.0011)))
                 deaths = min(deaths, r.infected)
                 if deaths > 0:
                     r.infected -= deaths
                     r.dead += deaths
-                    new_dna += deaths // 400000 + 1
+                    gain = deaths // 400000 + 1
+                    if self.abilities["Гемоглобин-усилитель"]["bought"]:
+                        gain *= 2
+                    new_dna += gain
 
-            # Регион вымер?
+            # Регион вымер (все либо мертвы, либо иммунны — вирус без хозяев)?
             if r.healthy == 0 and r.infected == 0 and not r.dead_region:
-                r.dead_region = True
-                self.add_news(f"[СМЕРТЬ] Регион {r.name} полностью вымер.")
+                r.infected_bool = False
+                if r.immune == 0:
+                    r.dead_region = True
+                    self.add_news(f"[СМЕРТЬ] Регион {r.name} полностью вымер.")
+                else:
+                    self.add_news(f"[ИММУНИТЕТ] {r.name}: вирус побеждён местным иммунитетом.")
 
             new_dna += 2 + int(r.infected / 5_000_000)  # ДНК за активность очага
 
@@ -346,7 +480,10 @@ class Game:
             for nb_idx in r.neighbors:
                 nb = self.regions[nb_idx]
                 if nb.healthy > 0 and not nb.infected_bool:
-                    chance = v.spread_chance * (r.infected / r.total_pop)
+                    chance = eff_spread * (r.infected / r.total_pop) \
+                             * v.climate_factor(nb)
+                    if nb.closed_by_human:
+                        chance *= 0.35          # закрытые границы мешают заносу
                     if random.random() < chance:
                         nb.infected_bool = True
                         nb.infected = 1
@@ -358,7 +495,8 @@ class Game:
         # Глобальные прыжки (высшая прокачка передачи)
         if 4 in v.bought["transmission"]:
             infected_list = [r for r in self.regions if r.infected_bool and r.infected > 100]
-            healthy_list = [r for r in self.regions if r.healthy > 0 and not r.infected_bool]
+            healthy_list = [r for r in self.regions
+                            if r.healthy > 0 and not r.infected_bool and not r.closed_by_human]
             if infected_list and healthy_list and random.random() < 0.25:
                 src = random.choice(infected_list)
                 dst = random.choice(healthy_list)
@@ -369,7 +507,7 @@ class Game:
 
         # Очки ДНК капают за активность вируса (скорость распространения заразы)
         inf_countries = sum(1 for r in self.regions if r.infected_bool and r.infected > 0)
-        self.virus.dna_points += new_dna + max(0, inf_countries - 1)
+        v.add_dna(new_dna + max(0, inf_countries - 1))
 
         # Разработка лекарства: старт через 30 секунд после нулевого пациента
         if self.started and self.elapsed >= CURE_START_DELAY:
@@ -381,7 +519,10 @@ class Game:
             world_pop = sum(r.total_pop for r in self.regions)
             awareness = min(1.0, inf_countries / len(self.regions))
             # "Тяжесть" симптомов — главный ускоритель разработки (видимые жертвы!)
-            base = 0.04 + v.severity * 0.055
+            if getattr(self, "cure_freeze", 0) > 0:
+                base = 0.0
+            else:
+                base = 0.04 + eff_sev * 0.055
             # Много больных = больше лабораторий и финансирования
             sick_share = infected_pop / max(1, world_pop)
             research_power = 0.5 + 1.0 * sick_share          # до 1.5x при пандемии
@@ -395,8 +536,15 @@ class Game:
                 speed *= max(0.0, (survivors - 0.01) / 0.04)
             self.cure_progress = min(100.0, self.cure_progress + speed)
 
+        # --- Фаза 3: случайные мутации вируса ---------------------------
+        self.mutate()
+
+        # --- Фаза 4: ответные действия человечества ----------------------
+        self.humanity_events(inf_countries)
+
         # Победа / поражение
-        alive_total = sum(r.healthy + r.infected for r in self.regions)
+        alive_total = sum(r.healthy + r.infected + r.immune for r in self.regions)
+        healthy_total = sum(r.healthy for r in self.regions)
         if self.cure_progress >= 100:
             self.game_over = True
             self.win = False
@@ -407,12 +555,20 @@ class Game:
             self.end_reason = "Все люди на Земле мертвы. Вы победили!"
         elif self.started:
             active = any(r.infected > 0 for r in self.regions)
-            remaining_healthy = any(r.healthy > 0 for r in self.regions)
+            remaining_healthy = healthy_total > 0
+            immune_share = sum(r.immune for r in self.regions) / max(1, alive_total)
             if remaining_healthy and not active:
                 # Носителей нет — вирус угас, здоровые регионы спаслись
                 self.game_over = True
                 self.win = False
                 self.end_reason = "Вирус угас: не осталось носителей, а здоровые регионы целы."
+            elif not remaining_healthy and immune_share > 0.5 and not active:
+                # Здоровых нет, но большинство выживших — иммунные переболевшие:
+                # патоген некого заражать, цивилизация возродится.
+                self.game_over = True
+                self.win = False
+                self.end_reason = ("Выжившие обзавелись коллективным иммунитетом. "
+                                   "Патоген остался без хозяев.")
             elif not remaining_healthy and 0 < alive_total < 1000:
                 # Все здоровые умерли, оставшиеся больные обречены — победа
                 self.game_over = True
@@ -432,7 +588,7 @@ class Game:
                     self.selected_branch = b["key"]
                     self.refresh_upgrade_buttons()
                 return
-        # Прокачки
+        # Прокачки генетики
         branch = self.selected_branch
         for b in self.buttons:
             if b["type"] == "upgrade" and b["rect"].collidepoint(pos):
@@ -443,14 +599,33 @@ class Game:
                 else:
                     self.add_news(f"Недостаточно ДНК для: {name}")
                 return
+        # Штаммы болезней
+        for b in self.buttons:
+            if b["type"] == "disease" and b["rect"].collidepoint(pos):
+                self.buy_disease(b["key"])
+                return
+        # Активные способности
+        for b in self.buttons:
+            if b["type"] == "ability" and b["rect"].collidepoint(pos):
+                self.use_ability(b["key"])
+                return
         # Карта
         for r in self.regions:
             if r.rect.collidepoint(pos):
                 if not self.started:
                     self.start_infection(r)
                 elif r.healthy > 0 and not r.infected_bool:
-                    # Прямое заражение кликом за 5 ДНК
-                    if self.virus.dna_points >= 5:
+                    # Регины с сильным иммунитетом дороже: 5 + 10*доля иммунных
+                    price = self.infection_price(r)
+                    if self.virus.dna_points >= price:
+                        self.virus.dna_points -= price
+                        r.infected_bool = True
+                        r.infected = 1
+                        r.healthy -= 1
+                        self.add_news(f"[ИНЪЕКЦИЯ] Принудительное заражение: {r.name}")
+                    else:
+                        self.add_news(f"Нужно {price} ДНК для ручного заражения.")
+                    return
                         self.virus.dna_points -= 5
                         r.infected_bool = True
                         r.infected = 1
@@ -626,9 +801,9 @@ class Game:
                     self.handle_click(ev.pos)
 
             if self.started and not self.game_over:
-                # Игровые часы (для лекарства) идут в реальном времени,
-                # а дискретная модель пандемии обновляется раз в секунду.
-                self.elapsed += dt
+                # Дискретная модель пандемии обновляется раз в секунду;
+                # игровые часы (self.elapsed) ведёт сам tick(), чтобы логика
+                # была одинаковой в окне игры и в headless-тестах.
                 self.tick_timer += dt
                 while self.tick_timer >= TICK_INTERVAL:
                     self.tick_timer -= TICK_INTERVAL
